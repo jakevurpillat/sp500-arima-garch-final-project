@@ -1,0 +1,492 @@
+---
+title: "ARIMA and GARCH Modeling of Daily S\\&P 500 Closing Prices"
+author: "Name: Jake Email: jakevurpillat@ucsb.edu"
+date: "PSTAT 174 Final Project"
+output:
+  pdf_document:
+    toc: false
+    number_sections: true
+    fig_caption: true
+    latex_engine: xelatex
+geometry: margin=0.8in
+fontsize: 10pt
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 7,
+  fig.height = 3.8,
+  fig.path = "figures/",
+  dpi = 300
+)
+
+dir.create("figures", showWarnings = FALSE)
+
+library(ggplot2)
+library(dplyr)
+library(readr)
+library(forecast)
+library(tseries)
+library(rugarch)
+
+theme_set(theme_minimal(base_size = 10))
+```
+
+\begin{abstract}
+This project analyzes five years of daily S\&P 500 closing index values from June 2, 2021 through June 2, 2026. The raw index level is treated as a nonstationary financial price series, while daily continuously compounded log returns are used for Box-Jenkins ARIMA modeling and GARCH volatility modeling. The conclusion emphasizes risk and volatility modeling rather than reliable stock price prediction.
+\end{abstract}
+
+\newpage
+
+```{r data-prep}
+# Read, clean, sort, and construct log prices and daily log returns.
+sp500_raw <- read_csv("data/SP500.csv", show_col_types = FALSE)
+n_raw <- nrow(sp500_raw)
+
+sp500 <- sp500_raw %>%
+  mutate(
+    observation_date = as.Date(observation_date),
+    SP500 = as.numeric(SP500)
+  ) %>%
+  filter(!is.na(observation_date), !is.na(SP500), SP500 > 0) %>%
+  arrange(observation_date) %>%
+  mutate(
+    log_sp500 = log(SP500),
+    return = log_sp500 - lag(log_sp500),
+    return_pct = 100 * return
+  )
+
+returns_df <- sp500 %>% filter(!is.na(return))
+return_ts <- ts(returns_df$return)
+return_pct_ts <- ts(returns_df$return_pct)
+log_price_ts <- ts(sp500$log_sp500)
+
+start_date <- min(sp500$observation_date)
+end_date <- max(sp500$observation_date)
+n_prices <- nrow(sp500)
+n_returns <- nrow(returns_df)
+n_removed <- n_raw - n_prices
+price_min <- min(sp500$SP500)
+price_max <- max(sp500$SP500)
+mean_ret <- mean(returns_df$return)
+sd_ret <- sd(returns_df$return)
+sample_size_table <- data.frame(
+  Quantity = c("Raw rows in SP500.csv", "Cleaned price observations", "Daily log return observations"),
+  Count = c(n_raw, n_prices, n_returns)
+)
+```
+
+# Introduction
+
+The S\&P 500 is one of the most widely followed measures of large-cap U.S. equity market performance. Because the index aggregates prices across many firms, it is often used as a measure for the health of the entirety of the U.S. stock market. This project studies daily market-close S\&P 500 index values over the last five years.
+
+The main challenge is that stock index price levels are typically nonstationary. Variance can change over time and their level can drift for a long time. Thus we will use the raw index level for visualization but our modellign will be largely driven by the daily log return. Log returns are more appropriate for ARIMA and GARCH modeling because they are closer to stationary.
+
+In this project we use two time-series methods, a Box-Jenkins ARIMA model is fit to daily log returns to describe short-run mean dynamics, and a GARCH model is fit to returns to describe volatility across time.
+
+# Data
+
+The data contains two columns observation date and SP500. These are daily market close index values from FRED. After converting dates, sorting chronologically, and removing missing or invalid values, the analysis contains `r n_prices` closing prices and `r n_returns` one-day log returns. This means `r n_removed` raw row(s) were removed during cleaning.
+
+```{r sample-size-table}
+knitr::kable(
+  sample_size_table,
+  align = c("l", "r"),
+  caption = "Sample-size accounting after data cleaning."
+)
+```
+
+The S\&P 500 ranged from `r round(price_min, 2)` to `r round(price_max, 2)` over this sample. The mean daily log return is `r signif(mean_ret, 3)`, and the daily return standard deviation is `r signif(sd_ret, 3)`. Since these are daily returns, small average values are expected; the more visually important feature is that the dispersion of returns changes over time.
+
+```{r price-plot, fig.cap="Daily S\\&P 500 closing index values."}
+p_price <- ggplot(sp500, aes(observation_date, SP500)) +
+  geom_line(color = "#1f6f8b", linewidth = 0.35) +
+  labs(x = "Date", y = "S&P 500 index level")
+p_price
+```
+
+Here we see the original closing price series. We do not observe a stable mean, instead clear long-run movement which is to be expected with the usual behavior of equity prices leading to a modelling of transformed returns, not raw price levels.
+
+```{r log-price-plot, fig.cap="Log S\\&P 500 closing index values."}
+p_log <- ggplot(sp500, aes(observation_date, log_sp500)) +
+  geom_line(color = "#2a7f62", linewidth = 0.35) +
+  labs(x = "Date", y = "log(S&P 500)")
+p_log
+```
+
+The log price plot preserves the trend behavior of the original price series while putting proportional changes on a more natural scale. The plot still appears nonstationary, because the level does not fluctuate around a fixed long-run mean.
+
+```{r return-plot, fig.cap="Daily S\\&P 500 log returns."}
+p_ret <- ggplot(returns_df, aes(observation_date, return_pct)) +
+  geom_hline(yintercept = 0, color = "gray55", linewidth = 0.25) +
+  geom_line(color = "#7a3f8f", linewidth = 0.3) +
+  labs(x = "Date", y = "Daily log return (%)")
+p_ret
+```
+
+The daily log return series is centered much closer to zero than the price level. It also displays volatility clustering: quiet periods with small movements are followed by other quiet periods, while turbulent periods contain several large absolute returns close together. This visual pattern is a key motivation for using GARCH in addition to ARIMA.
+
+# Methodology
+
+## ARIMA Model
+
+The Box-Jenkins framework models a stationary time series using autoregressive and moving-average terms. Since the raw price and log price series are nonstationary, this report fits ARMA models to log returns, which are already first differences of log prices. 
+
+Trading data do not have a natural fixed calendar seasonality after weekends and holidays are removed. The observations are ordered trading days rather than evenly spaced calendar days with a clear weekly or monthly seasonal cycle. Therefore, no seasonal SARIMA component is forced.
+
+## GARCH Model
+
+ARIMA models describe conditional mean dynamics but assume constant innovation variance. Financial returns often violate this assumption because volatility clusters over time. A GARCH(1,1) model captures this by allowing conditional variance to depend on recent squared shocks and past conditional variance:
+
+Before fitting GARCH, squared returns and squared ARIMA residuals are checked for autocorrelation.
+
+# Results
+
+## ACF, PACF, and Stationarity
+
+```{r acf-pacf-log-price, fig.cap="ACF and PACF of log prices."}
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+acf(log_price_ts, main = "ACF: log prices", lag.max = 40)
+pacf(log_price_ts, main = "PACF: log prices", lag.max = 40)
+par(mfrow = c(1, 1))
+```
+
+The autocorrelation in log prices decays very slowly, which is a standard symptom of nonstationarity. The log price ACF therefore supports the decision not to model price levels directly with a stationary ARMA model.
+
+```{r acf-pacf-returns, fig.cap="ACF and PACF of daily log returns."}
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+acf(return_ts, main = "ACF: log returns", lag.max = 40)
+pacf(return_ts, main = "PACF: log returns", lag.max = 40)
+par(mfrow = c(1, 1))
+```
+
+The return ACF and PACF show much weaker dependence than the log price series. Any autocorrelation is  small in magnitude, which is typical for liquid stock index returns, suggesting that the conditional mean model should be simple.
+
+```{r stationarity-tests}
+# Augmented Dickey-Fuller checks for unit-root behavior.
+adf_log_price <- adf.test(sp500$log_sp500)
+adf_return <- adf.test(returns_df$return)
+adf_pvalues <- c(adf_log_price$p.value, adf_return$p.value)
+
+stationarity_table <- data.frame(
+  Series = c("Log S\\&P 500 price", "Daily log return"),
+  ADF_Statistic = c(unname(adf_log_price$statistic), unname(adf_return$statistic)),
+  P_Value = ifelse(adf_pvalues < 0.001, "< 0.001", sprintf("%.3f", adf_pvalues))
+)
+knitr::kable(
+  stationarity_table,
+  digits = 4,
+  align = c("l", "r", "r"),
+  caption = "Augmented Dickey-Fuller unit-root checks."
+)
+```
+
+The ADF test results reinforce the graphical evidence. The log price series is much less compatible with stationarity than the daily log return series. Because the return series is the first difference of log prices, ARIMA and GARCH modeling are conducted on returns.
+
+## ARIMA Model Selection
+
+```{r arima-selection}
+# Compare a small set of ARMA models suggested by the ACF/PACF.
+arma00 <- Arima(return_ts, order = c(0, 0, 0), include.mean = TRUE, method = "ML")
+arma10 <- Arima(return_ts, order = c(1, 0, 0), include.mean = TRUE, method = "ML")
+arma01 <- Arima(return_ts, order = c(0, 0, 1), include.mean = TRUE, method = "ML")
+arma11 <- Arima(return_ts, order = c(1, 0, 1), include.mean = TRUE, method = "ML")
+arma20 <- Arima(return_ts, order = c(2, 0, 0), include.mean = TRUE, method = "ML")
+arma02 <- Arima(return_ts, order = c(0, 0, 2), include.mean = TRUE, method = "ML")
+
+manual_table <- data.frame(
+  Model = c("ARMA(0,0)", "ARMA(1,0)", "ARMA(0,1)", "ARMA(1,1)", "ARMA(2,0)", "ARMA(0,2)"),
+  AICc = c(arma00$aicc, arma10$aicc, arma01$aicc, arma11$aicc, arma20$aicc, arma02$aicc),
+  BIC = c(BIC(arma00), BIC(arma10), BIC(arma01), BIC(arma11), BIC(arma20), BIC(arma02))
+) %>%
+  arrange(AICc)
+
+selected_fit <- arma00
+selected_order <- c(p = 0, d = 0, q = 0)
+selected_label <- "ARIMA(0,0,0) on log returns"
+
+knitr::kable(
+  manual_table,
+  digits = 5,
+  align = c("l", "r", "r"),
+  caption = "Manual ARMA model comparison for daily log returns, sorted by AICc."
+)
+```
+
+The best models are all low-order, which agrees with the weak return ACF/PACF. For this sample, the selected ARIMA(0,0,0) return model says that the best Box-Jenkins mean specification is essentially a constant mean return plus white-noise shocks.
+
+```{r arima-summary}
+arima_coef_table <- data.frame(
+  Term = names(coef(selected_fit)),
+  Estimate = as.numeric(coef(selected_fit))
+)
+knitr::kable(
+  arima_coef_table,
+  digits = 6,
+  align = c("l", "r"),
+  caption = paste("Estimated coefficients for", selected_label)
+)
+```
+
+The fitted ARIMA coefficients summarize short-run return dependence. With the selected ARIMA(0,0,0) return model, the only estimated mean parameter is the drift or unconditional mean return. Its economic interpretation should be modest: the model does not find useful autoregressive or moving-average structure in daily returns.
+
+## ARIMA Residual Diagnostics
+
+```{r arima-resid-diagnostics, fig.cap="ARIMA residual diagnostics: time plot, ACF, and normal Q-Q plot."}
+arima_resid <- as.numeric(residuals(selected_fit))
+par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+plot(arima_resid, type = "l", col = "#365f91", main = "Residuals", xlab = "Trading day", ylab = "Residual")
+acf(arima_resid, main = "Residual ACF", lag.max = 40)
+qqnorm(arima_resid, main = "Normal Q-Q")
+qqline(arima_resid, col = "#b33a3a", lwd = 2)
+par(mfrow = c(1, 1))
+```
+
+The residual time plot is centered near zero, and the residual ACF is used to check whether the mean model has left substantial linear dependence behind. The Q-Q plot is important because financial returns often have heavier tails than a normal distribution. Tail deviations from the reference line indicate heavy-tailed financial returns, so normal-error ARIMA inference should be interpreted cautiously.
+
+```{r arima-ljung-box}
+arima_lb <- Box.test(arima_resid, lag = 20, type = "Ljung-Box", fitdf = selected_order["p"] + selected_order["q"])
+arima_lb_sq <- Box.test(arima_resid^2, lag = 20, type = "Ljung-Box", fitdf = selected_order["p"] + selected_order["q"])
+arima_pvalues <- c(arima_lb$p.value, arima_lb_sq$p.value)
+arima_diag_table <- data.frame(
+  Test = c("Ljung-Box on ARIMA residuals", "Ljung-Box on squared ARIMA residuals"),
+  Statistic = c(unname(arima_lb$statistic), unname(arima_lb_sq$statistic)),
+  DF = c(unname(arima_lb$parameter), unname(arima_lb_sq$parameter)),
+  P_Value = ifelse(arima_pvalues < 0.001, "< 0.001", sprintf("%.3f", arima_pvalues))
+)
+knitr::kable(
+  arima_diag_table,
+  digits = 4,
+  align = c("l", "r", "r", "r"),
+  caption = "Ljung-Box diagnostics for ARIMA residuals."
+)
+```
+
+The Ljung-Box test on residuals evaluates remaining serial correlation in the conditional mean. The same test on squared residuals is a simple check for remaining volatility dependence. Evidence of dependence in squared residuals supports moving from constant-variance ARIMA errors to a GARCH volatility model.
+
+```{r squared-acf-before-garch, fig.cap="ACF of squared daily log returns and squared ARIMA residuals."}
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+acf(return_ts^2, main = "ACF: squared returns", lag.max = 40)
+acf(arima_resid^2, main = "ACF: squared ARIMA residuals", lag.max = 40)
+par(mfrow = c(1, 1))
+```
+
+The ACF of squared returns and squared ARIMA residuals focuses on volatility dependence rather than mean dependence. Visible autocorrelation in these squared series is consistent with volatility clustering: large shocks tend to be followed by periods in which large shocks are more likely.
+
+```{r arch-test}
+arch_test <- Box.test(arima_resid^2, lag = 12, type = "Ljung-Box")
+arch_table <- data.frame(
+  Method = "Ljung-Box test on squared ARIMA residuals",
+  Statistic = unname(arch_test$statistic),
+  DF = unname(arch_test$parameter),
+  P_Value = ifelse(arch_test$p.value < 0.001, "< 0.001", sprintf("%.3f", arch_test$p.value))
+)
+knitr::kable(
+  arch_table,
+  digits = 4,
+  align = c("l", "r", "r", "r"),
+  caption = "ARCH-type volatility check."
+)
+```
+
+The Ljung-Box test on squared ARIMA residuals gives a formal check for volatility dependence. A small p-value would indicate that squared residuals are not behaving like independent noise, which is evidence in favor of modeling conditional variance with GARCH.
+
+## Forecast Plot
+
+```{r arima-forecast, fig.cap="Twenty-trading-day ARIMA forecast for daily log returns."}
+return_forecast <- forecast(selected_fit, h = 20)
+autoplot(return_forecast) +
+  labs(x = "Forecast horizon", y = "Daily log return", title = NULL)
+```
+
+The ARIMA forecast horizon is 20 trading days. Because the selected return model is ARIMA(0,0,0), the point forecast is centered near the unconditional mean daily log return rather than showing a strong directional pattern. The uncertainty interval is much wider than the point forecast itself, so the plot should not be interpreted as a reliable trading signal. Instead, it shows that the estimated conditional mean is small relative to normal day-to-day market uncertainty.
+
+## GARCH Model Estimation
+
+```{r garch-fit}
+# Fit GARCH(1,1) to percent log returns, using the selected ARMA order in the mean.
+garch_p <- min(as.integer(selected_order["p"]), 2)
+garch_q <- min(as.integer(selected_order["q"]), 2)
+
+garch_spec <- ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(1, 1)),
+  mean.model = list(armaOrder = c(garch_p, garch_q), include.mean = TRUE),
+  distribution.model = "std"
+)
+
+garch_fit <- ugarchfit(
+  spec = garch_spec,
+  data = return_pct_ts,
+  solver = "hybrid"
+)
+
+garch_coef <- data.frame(
+  Parameter = names(coef(garch_fit)),
+  Estimate = as.numeric(coef(garch_fit))
+)
+garch_alpha1 <- unname(coef(garch_fit)["alpha1"])
+garch_beta1 <- unname(coef(garch_fit)["beta1"])
+garch_persistence <- garch_alpha1 + garch_beta1
+garch_persistence_table <- data.frame(
+  Quantity = c("alpha1", "beta1", "alpha1 + beta1"),
+  Estimate = c(garch_alpha1, garch_beta1, garch_persistence)
+)
+knitr::kable(
+  garch_coef,
+  digits = 5,
+  align = c("l", "r"),
+  caption = "GARCH(1,1) estimates for percent daily log returns."
+)
+```
+
+```{r garch-persistence-table}
+knitr::kable(
+  garch_persistence_table,
+  digits = 5,
+  align = c("l", "r"),
+  caption = "Estimated GARCH volatility persistence."
+)
+```
+
+The GARCH model estimates the conditional mean and conditional variance jointly. The ARCH parameter measures the immediate impact of recent shocks, while the GARCH parameter measures persistence from past conditional volatility. A value close to one means volatility shocks decay slowly over time, so a turbulent trading period can affect estimated risk for many following days. Here we explicitly model conditional variance instead of equally assuming all periods are as volatile.
+
+```{r garch-volatility, fig.cap="Fitted conditional volatility from the GARCH(1,1) model."}
+garch_vol_df <- data.frame(
+  observation_date = returns_df$observation_date,
+  sigma = as.numeric(sigma(garch_fit))
+)
+
+ggplot(garch_vol_df, aes(observation_date, sigma)) +
+  geom_line(color = "#b05a2a", linewidth = 0.35) +
+  labs(x = "Date", y = "Conditional volatility (%)")
+```
+
+The fitted volatility plot shows that risk is not constant across the sample. Periods with larger returns tend to correspond to elevated conditional volatility, and the model smooths these episodes into persistent volatility regimes. This directly addresses a limitation of the ARIMA model, whose basic residual assumption treats innovation variance as constant.
+
+## GARCH Residual Diagnostics
+
+```{r garch-resid-diagnostics, fig.cap="GARCH standardized residual diagnostics."}
+garch_z <- as.numeric(residuals(garch_fit, standardize = TRUE))
+garch_z <- garch_z[is.finite(garch_z)]
+
+par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+plot(garch_z, type = "l", col = "#365f91", main = "Standardized residuals", xlab = "Trading day", ylab = "z")
+acf(garch_z, main = "Residual ACF", lag.max = 40)
+acf(garch_z^2, main = "Squared residual ACF", lag.max = 40)
+qqnorm(garch_z, main = "Normal Q-Q")
+qqline(garch_z, col = "#b33a3a", lwd = 2)
+par(mfrow = c(1, 1))
+```
+
+After standardization by the fitted conditional volatility, the residuals should be closer to a constant-variance white-noise sequence. The standardized residual ACF checks whether mean dependence remains, while the squared standardized residual ACF checks whether volatility dependence remains. The Q-Q plot may still show heavy tails, which is why a Student-\(t\) innovation distribution is used to reduce volatility clustering.
+
+```{r garch-ljung-box}
+garch_lb <- Box.test(garch_z, lag = 20, type = "Ljung-Box")
+garch_lb_sq <- Box.test(garch_z^2, lag = 20, type = "Ljung-Box")
+garch_pvalues <- c(garch_lb$p.value, garch_lb_sq$p.value)
+garch_diag_table <- data.frame(
+  Test = c("Ljung-Box on standardized residuals", "Ljung-Box on squared standardized residuals"),
+  Statistic = c(unname(garch_lb$statistic), unname(garch_lb_sq$statistic)),
+  DF = c(unname(garch_lb$parameter), unname(garch_lb_sq$parameter)),
+  P_Value = ifelse(garch_pvalues < 0.001, "< 0.001", sprintf("%.3f", garch_pvalues))
+)
+knitr::kable(
+  garch_diag_table,
+  digits = 4,
+  align = c("l", "r", "r", "r"),
+  caption = "GARCH residual Ljung-Box diagnostics."
+)
+```
+
+
+# Conclusion and Future Study
+
+The price levels are nonstationary therefore daily log returns are the correct modelling target for the Box-Jenkins.
+
+The ARIMA analysis found only limited short-run dependence in daily returns. This is consistent with the practical difficulty of predicting stock market returns from their own recent values.
+
+
+The GARCH analysis adds a more useful financial interpretation by modeling time-varying volatility. The return plot and fitted conditional volatility show clear volatility clustering, meaning that high-risk periods tend to persist. GARCH improves on a constant-variance ARIMA residual assumption by allowing risk to evolve over time.
+
+Future work could compare alternative innovation distributions, asymmetric volatility models such as GJR-GARCH or EGARCH, and models using additional market predictors such as interest rates, volume, option-implied volatility, or macroeconomic announcements.
+
+# References
+
+Bollerslev, T. (1986). Generalized autoregressive conditional heteroskedasticity. *Journal of Econometrics, 31*(3), 307--327.
+
+Box, G. E. P., Jenkins, G. M., Reinsel, G. C., and Ljung, G. M. (2015). *Time Series Analysis: Forecasting and Control* (5th ed.). Wiley.
+
+Engle, R. F. (1982). Autoregressive conditional heteroskedasticity with estimates of the variance of United Kingdom inflation. *Econometrica, 50*(4), 987--1007.
+
+Federal Reserve Bank of St. Louis. FRED Economic Data, S\&P 500 (`SP500`) series. Source: S\&P Dow Jones Indices LLC.
+
+Hyndman, R. J., and Khandakar, Y. (2008). Automatic time series forecasting: The forecast package for R. *Journal of Statistical Software, 27*(3), 1--22.
+
+S\&P Dow Jones Indices LLC. S\&P 500 Index data, distributed through FRED.
+
+\newpage
+
+# Code Appendix
+
+The following code shows the main analysis workflow used in this report.
+
+```{r appendix-code, echo=TRUE, eval=FALSE}
+library(ggplot2)
+library(dplyr)
+library(readr)
+library(forecast)
+library(tseries)
+library(rugarch)
+
+sp500_raw <- read_csv("data/SP500.csv", show_col_types = FALSE)
+sp500 <- sp500_raw %>%
+  mutate(
+    observation_date = as.Date(observation_date),
+    SP500 = as.numeric(SP500)
+  ) %>%
+  filter(!is.na(observation_date), !is.na(SP500), SP500 > 0) %>%
+  arrange(observation_date) %>%
+  mutate(
+    log_sp500 = log(SP500),
+    return = log_sp500 - lag(log_sp500),
+    return_pct = 100 * return
+  )
+
+returns_df <- sp500 %>% filter(!is.na(return))
+return_ts <- ts(returns_df$return)
+return_pct_ts <- ts(returns_df$return_pct)
+
+arma00 <- Arima(return_ts, order = c(0, 0, 0), include.mean = TRUE, method = "ML")
+arma10 <- Arima(return_ts, order = c(1, 0, 0), include.mean = TRUE, method = "ML")
+arma01 <- Arima(return_ts, order = c(0, 0, 1), include.mean = TRUE, method = "ML")
+arma11 <- Arima(return_ts, order = c(1, 0, 1), include.mean = TRUE, method = "ML")
+arma20 <- Arima(return_ts, order = c(2, 0, 0), include.mean = TRUE, method = "ML")
+arma02 <- Arima(return_ts, order = c(0, 0, 2), include.mean = TRUE, method = "ML")
+
+model_table <- data.frame(
+  Model = c("ARMA(0,0)", "ARMA(1,0)", "ARMA(0,1)", "ARMA(1,1)", "ARMA(2,0)", "ARMA(0,2)"),
+  AICc = c(arma00$aicc, arma10$aicc, arma01$aicc, arma11$aicc, arma20$aicc, arma02$aicc),
+  BIC = c(BIC(arma00), BIC(arma10), BIC(arma01), BIC(arma11), BIC(arma20), BIC(arma02))
+)
+
+selected_fit <- arma00
+arima_resid <- as.numeric(residuals(selected_fit))
+Box.test(arima_resid, lag = 20, type = "Ljung-Box")
+Box.test(arima_resid^2, lag = 20, type = "Ljung-Box")
+
+garch_spec <- ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(1, 1)),
+  mean.model = list(armaOrder = c(0, 0), include.mean = TRUE),
+  distribution.model = "std"
+)
+garch_fit <- ugarchfit(spec = garch_spec, data = return_pct_ts, solver = "hybrid")
+coef(garch_fit)
+
+garch_z <- as.numeric(residuals(garch_fit, standardize = TRUE))
+Box.test(garch_z, lag = 20, type = "Ljung-Box")
+Box.test(garch_z^2, lag = 20, type = "Ljung-Box")
+```

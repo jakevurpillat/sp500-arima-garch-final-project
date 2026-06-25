@@ -1,0 +1,26 @@
+.DS_Store
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+
+# Local R package library installed for rendering on this machine
+r-lib/
+
+# R Markdown / LaTeX intermediates
+*_cache/
+*_files/
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.tex
+
+# Keep final deliverables
+!sp500_arima_garch_report.pdf
+!figures/
+!figures/*.pdf
